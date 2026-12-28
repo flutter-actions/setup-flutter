@@ -147,9 +147,20 @@ if [ ! -d "${FLUTTER_RUNNER_TOOL_CACHE}" ]; then
 	then
 		tar -C "${FLUTTER_RUNNER_TOOL_CACHE}" -xf ${FLUTTER_BUILD_ARTIFACT_FILE} >/dev/null
 		EXTRACT_ARCHIVE_CODE=$?
-	else
+	elif command -v unzip >/dev/null 2>&1
+	then
 		unzip ${FLUTTER_BUILD_ARTIFACT_FILE} -d "${FLUTTER_RUNNER_TOOL_CACHE}" >/dev/null
 		EXTRACT_ARCHIVE_CODE=$?
+	elif [[ $FLUTTER_OS == "windows" ]]
+	then
+		# Git for Windows no longer ships unzip; use Windows' built-in tar.exe (bsdtar),
+		# since Git Bash's tar is GNU tar and cannot extract zip archives.
+		"$(cygpath --sysdir)/tar.exe" -xf "$(cygpath -w "${FLUTTER_BUILD_ARTIFACT_FILE}")" -C "$(cygpath -w "${FLUTTER_RUNNER_TOOL_CACHE}")" >/dev/null
+		EXTRACT_ARCHIVE_CODE=$?
+	else
+		echo ""
+		echo "::error::unzip not found. Unable to extract Flutter SDK archive."
+		exit 1
 	fi
 	if [ $EXTRACT_ARCHIVE_CODE -eq 0 ]; then
 		echo ": OK"
