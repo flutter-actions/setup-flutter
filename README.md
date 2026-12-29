@@ -97,6 +97,10 @@ You can automated job matrix across multiple version of **Flutter SDK** by using
 
 ## Troubleshooting
 
+### No Flutter SDK is available for the runner
+
+Check the [Flutter SDK archive](https://docs.flutter.dev/install/archive) for a release matching your runner's OS and architecture, version, and channel. If the requested build is unavailable, choose another runner or SDK version. With `latest`, the action falls back to the most recent available release for the same channel and architecture.
+
 ### Apple Silicon
 
 If you are running this on `self-hosted` runner specially with Apple Silicon Mac only Flutter SDK v3.0.0 or later are supported.

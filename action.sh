@@ -22,81 +22,41 @@ if [ $? -ne 0 ]; then
 	echo -e "::error::Failed to fetch Flutter SDK release manifest."
 	exit 1
 fi
-if [ ! -f "$FLUTTER_RELEASE_MANIFEST_FILE" ]; then
-	echo -e "::error::Failed to parse Flutter SDK release manifest."
+
+# Use one release for the version, archive path and checksum. The current
+# release may not yet be available for every architecture in the channel.
+FLUTTER_VERSION=${FLUTTER_VERSION#v}
+if ! FLUTTER_RELEASE=$(jq -cj --arg channel "$FLUTTER_CHANNEL" --arg arch "$FLUTTER_ARCH" --arg version "$FLUTTER_VERSION" '
+	.current_release[$channel] as $current
+	| [.releases[] | select(.channel == $channel and .dart_sdk_arch == $arch)]
+	| if $version == "latest" then
+		(map(select(.hash == $current))[0] // .[0])
+	  else
+		map(select(.version == $version))[0]
+	  end
+	| select(. != null)
+	| {version, archive, sha256, current: (.hash == $current)}
+' "$FLUTTER_RELEASE_MANIFEST_FILE"); then
+	echo "::error::Failed to parse Flutter SDK release manifest."
 	exit 1
 fi
 
-# Automatically determine the latest Flutter SDK version via the release manifest
-if [[ $FLUTTER_VERSION == "latest" ]]; then
-	echo "You have selected to install the latest Flutter SDK (${FLUTTER_CHANNEL}) channel on \"${FLUTTER_OS}_${FLUTTER_ARCH}\"."
-	echo "Attempting to determine the latest Flutter SDK version..."
-
-	# Determine the latest Flutter SDK version
-	__HASH=$(jq -r ".current_release.${FLUTTER_CHANNEL}" "$FLUTTER_RELEASE_MANIFEST_FILE")
-	__QUERY="select(.hash == \"${__HASH}\" and .dart_sdk_arch == \"${FLUTTER_ARCH}\")"
-
-	# Find the version with matching current release hash and architecture
-	# If no matching version is found, try to find the version with matching channel and architecture instead
-	FLUTTER_VERSION=$(jq -r ".releases | map(${__QUERY}) | .[0].version" "$FLUTTER_RELEASE_MANIFEST_FILE")
-	if [ -z "$FLUTTER_VERSION" ] || [ "$FLUTTER_VERSION" == "null" ]; then
-
-		# This is the last ditch effort to find a matching version
-		# Some architectures may not have a matching version in the current release
-		# I guess well-played Flutter team, well-played...
-
-		echo "::warning::No matching version found for the current release hash and architecture. (hash = ${__HASH})"
-		echo "::warning::Attempting to find the latest version with matching channel and architecture instead..."
-		__QUERY="select(.channel == \"${FLUTTER_CHANNEL}\" and .dart_sdk_arch == \"${FLUTTER_ARCH}\")"
-		FLUTTER_VERSION=$(jq -r ".releases | map(${__QUERY}) | .[0].version" "$FLUTTER_RELEASE_MANIFEST_FILE")
-
-		if [ -z "$FLUTTER_VERSION" ] || [ "$FLUTTER_VERSION" == "null" ]; then
-			echo -e "::error::Failed to determine the latest Flutter SDK version."
-			exit 1
-		fi
+if [[ $FLUTTER_VERSION == "latest" && -n $FLUTTER_RELEASE ]]; then
+	if ! FLUTTER_VERSION=$(jq -ej '.version // empty' <<< "$FLUTTER_RELEASE"); then
+		echo "::error::Missing version in the Flutter SDK release manifest."
+		exit 1
+	fi
+	if ! jq -e '.current' <<< "$FLUTTER_RELEASE" >/dev/null; then
+		echo "::warning::The current ${FLUTTER_CHANNEL} release is unavailable for ${OS} ${ARCH}. Using ${FLUTTER_VERSION} instead."
 	fi
 	echo "Found the latest Flutter SDK version: ${FLUTTER_VERSION}"
 fi
 
-# Strip 'v' prefix from the version
-if [[ $FLUTTER_VERSION == v* ]]
-then
-	FLUTTER_VERSION=$(echo $FLUTTER_VERSION | sed 's/^v//')
+# Preserve the minimum version hint for Apple Silicon.
+if [[ $FLUTTER_OS == "macos" && $FLUTTER_ARCH == "arm64" && $FLUTTER_VERSION < 3.* ]]; then
+	echo "::error::Flutter SDK version \"${FLUTTER_VERSION}\" is not supported on Apple Silicon. Please use version 3.0.0 or higher."
+	exit 1
 fi
-
-# Fix Flutter SDK version for Apple Silicon
-FLUTTER_BUILD_OS=$FLUTTER_OS
-if [[ $FLUTTER_OS == "macos" && $FLUTTER_ARCH == "arm64" ]]; then
-	if [[ $FLUTTER_VERSION < 3.* ]]; then
-		echo -e "::error::Flutter SDK version \"${FLUTTER_VERSION}\" is not supported on Apple Silicon. Please use version 3.0.0 or higher."
-		exit 1
-	fi
-
-	FLUTTER_BUILD_OS="macos_arm64"
-	echo "Apple Silicon detected, using \"${FLUTTER_BUILD_OS}\" build!"
-fi
-
-# OS archive file extension
-EXT="zip"
-if [[ $FLUTTER_OS == "linux" ]]
-then
-	EXT="tar.xz"
-fi
-
-# Construct Flutter SDK build artifact URL
-#   ---------- Linux ----------
-#   /stable    /linux/     flutter_linux_2.10.2-stable.tar.xz
-#   /beta      /linux/     flutter_linux_3.1.0-9.0.pre-beta.tar.xz
-#   ---------- macOS ----------
-#   /stable    /macos/     flutter_macos_3.0.2-stable.zip
-#   /stable    /macos/     flutter_macos_arm64_3.0.2-stable.zip
-#   /beta      /macos/     flutter_macos_arm64_3.1.0-9.0.pre-beta.zip
-#   /beta      /macos/     flutter_macos_3.1.0-9.0.pre-beta.zip
-#   ---------- Windows ----------
-#   /stable    /windows/   flutter_windows_3.0.2-stable.zip
-#   /beta      /windows/   flutter_windows_3.1.0-9.0.pre-beta.zip
-FLUTTER_BUILD_ARTIFACT_ID="flutter_${FLUTTER_BUILD_OS}_${FLUTTER_VERSION}-${FLUTTER_CHANNEL}.${EXT}"
-FLUTTER_BUILD_ARTIFACT_URL="${FLUTTER_RELEASE_URL}/${FLUTTER_CHANNEL}/${FLUTTER_OS}/${FLUTTER_BUILD_ARTIFACT_ID}"
 
 # Flutter runner tool cache and pub cache
 # Thanks to @alijvhr for providing a fix, https://github.com/flutter-actions/setup-flutter/pull/11
@@ -104,7 +64,21 @@ FLUTTER_RUNNER_TOOL_CACHE="${RUNNER_TOOL_CACHE}/flutter/${FLUTTER_VERSION}/${FLU
 FLUTTER_PUB_CACHE="${RUNNER_TEMP}/flutter/pub-cache"
 
 # Check if Flutter SDK already exists, otherwise download and install
-if [ ! -d "${FLUTTER_RUNNER_TOOL_CACHE}" ]; then
+if [[ $FLUTTER_VERSION == "latest" || ! -d "$FLUTTER_RUNNER_TOOL_CACHE" ]]; then
+	if [[ -z $FLUTTER_RELEASE ]]; then
+		echo "::error::No Flutter SDK is available for ${OS} ${ARCH} (version: ${FLUTTER_VERSION}, channel: ${FLUTTER_CHANNEL}). Choose another runner or SDK version."
+		exit 1
+	fi
+
+	FLUTTER_RELEASE_ARCHIVE=$(jq -j '.archive // empty' <<< "$FLUTTER_RELEASE")
+	FLUTTER_RELEASE_SHA256=$(jq -j '.sha256 // empty' <<< "$FLUTTER_RELEASE")
+	if [[ -z $FLUTTER_RELEASE_ARCHIVE || -z $FLUTTER_RELEASE_SHA256 ]]; then
+		echo "::error::Missing archive or checksum in the Flutter SDK release manifest."
+		exit 1
+	fi
+	FLUTTER_BUILD_ARTIFACT_ID="${FLUTTER_RELEASE_ARCHIVE##*/}"
+	FLUTTER_BUILD_ARTIFACT_URL="${FLUTTER_RELEASE_URL}/${FLUTTER_RELEASE_ARCHIVE}"
+
 	echo "Installing Flutter SDK version: ${FLUTTER_VERSION} (${FLUTTER_CHANNEL}) on \"${FLUTTER_OS}_${FLUTTER_ARCH}\" ..."
 
 	# Download Flutter SDK build artifact
@@ -117,25 +91,20 @@ if [ ! -d "${FLUTTER_RUNNER_TOOL_CACHE}" ]; then
 	fi
 
 	# Verifying checksum
-	__QUERY="select(.version == \"${FLUTTER_VERSION}\" and .channel == \"${FLUTTER_CHANNEL}\" and .dart_sdk_arch == \"${FLUTTER_ARCH}\")"
-	FLUTTER_RELEASE_SHA256=$(jq -r ".releases | map(${__QUERY}) | .[0].sha256" "$FLUTTER_RELEASE_MANIFEST_FILE")
-	if [[ -n "${FLUTTER_RELEASE_SHA256}" ]]; then
-		FLUTTER_RELEASE_SHA256_CODE=0
-		echo -n "Verifying checksum: "
-		if [[ $FLUTTER_OS == "macos" ]]
-		then
-			# Note: on macOS put 2 spaces between the hash and the filename
-			echo "${FLUTTER_RELEASE_SHA256}  ${FLUTTER_BUILD_ARTIFACT_FILE}" | shasum -a 256 -c -
-			FLUTTER_RELEASE_SHA256_CODE=$?
-		else
-			echo "${FLUTTER_RELEASE_SHA256} ${FLUTTER_BUILD_ARTIFACT_FILE}" | sha256sum -c -
-			FLUTTER_RELEASE_SHA256_CODE=$?
-		fi
-		if [ $FLUTTER_RELEASE_SHA256_CODE -ne 0 ]; then
-			echo "${FLUTTER_RELEASE_SHA256} ${FLUTTER_BUILD_ARTIFACT_FILE}: FAILED"
-			echo "::error::Checksum verification failed! Please check passed arguments."
-			exit 1
-		fi
+	echo -n "Verifying checksum: "
+	if [[ $FLUTTER_OS == "macos" ]]
+	then
+		# Note: on macOS put 2 spaces between the hash and the filename
+		echo "${FLUTTER_RELEASE_SHA256}  ${FLUTTER_BUILD_ARTIFACT_FILE}" | shasum -a 256 -c -
+		FLUTTER_RELEASE_SHA256_CODE=$?
+	else
+		echo "${FLUTTER_RELEASE_SHA256} ${FLUTTER_BUILD_ARTIFACT_FILE}" | sha256sum -c -
+		FLUTTER_RELEASE_SHA256_CODE=$?
+	fi
+	if [ $FLUTTER_RELEASE_SHA256_CODE -ne 0 ]; then
+		echo "${FLUTTER_RELEASE_SHA256} ${FLUTTER_BUILD_ARTIFACT_FILE}: FAILED"
+		echo "::error::Checksum verification failed! Please check passed arguments."
+		exit 1
 	fi
 
 	# Prepare runner tool cache
